@@ -27,17 +27,39 @@ check_no_proxy() {
   local target_host
   target_host="$(python -c 'from urllib.parse import urlparse; import os; print(urlparse(os.environ["PROXY_TARGET_URL"]).hostname or "")')"
   [[ -z "$target_host" ]] && return
-  local entry
+  local entry host
   IFS=',' read -ra entries <<< "${NO_PROXY:-}"
   for entry in "${entries[@]}"; do
     entry="${entry//[[:space:]]/}"
     entry="${entry#.}"
     entry="${entry%%:*}"
-    if [[ "$entry" == "*" || "$entry" == "$target_host" || "$target_host" == *".$entry" ]]; then
-      echo "NO_PROXY would bypass the configured target host."
-      exit 1
+    entry="$(tr '[:upper:]' '[:lower:]' <<< "$entry")"
+    for host in "$target_host" jwxt.njfu.edu.cn uia.njfu.edu.cn ehall.njfu.edu.cn dapp.njfu.edu.cn; do
+      if [[ "$entry" == "*" || "$entry" == "$host" || "$host" == *".$entry" ]]; then
+        echo "NO_PROXY would bypass a school service."
+        exit 1
+      fi
+    done
+  done
+}
+
+school_reachable() {
+  local target status elapsed
+  local portal_url
+  portal_url="$(PYTHONPATH=scripts python -c 'from portal_timetable import PORTAL_URL; print(PORTAL_URL)')"
+  for target in "${PROXY_TARGET_URL:-https://jwxt.njfu.edu.cn/}" "$portal_url"; do
+    if curl --silent --noproxy '' --proxy "$proxy_url" --connect-timeout 8 --max-time 20 \
+        --write-out '%{http_code} %{time_total}\n' --output /dev/null "$target" > "$work_dir/target.metrics"; then
+      read -r status elapsed < "$work_dir/target.metrics"
+      echo "School reachability check: HTTP $status in ${elapsed}s."
+      if [[ "$status" =~ ^[23][0-9][0-9]$ ]]; then
+        return 0
+      fi
+    else
+      echo "School reachability check failed."
     fi
   done
+  return 1
 }
 
 provider_is_ready() {
@@ -167,42 +189,15 @@ for delay in 1 2 4; do
       read -r status elapsed < "$work_dir/egress.metrics"
       if [[ "$status" == "200" && "$country" == "CN" ]]; then
         echo "Proxy egress check succeeded: HTTP $status in ${elapsed}s; region=CN."
-        if [[ -n "${PROXY_TARGET_URL:-}" ]]; then
-          if curl --silent --show-error --noproxy '' --proxy "$proxy_url" --connect-timeout 8 --max-time 20 \
-            --write-out '%{http_code} %{time_total}\n' --output /dev/null "$PROXY_TARGET_URL" > "$work_dir/target.metrics" 2>/dev/null; then
-            read -r target_status target_elapsed < "$work_dir/target.metrics"
-            if [[ "$target_status" =~ ^[23][0-9][0-9]$ ]]; then
-              echo "Target reachability check succeeded: HTTP $target_status in ${target_elapsed}s."
-              write_output "proxy=$proxy_url"
-              exit 0
-            fi
-            echo "Target reachability check returned HTTP $target_status in ${target_elapsed}s."
-            exit 1
-          fi
-          echo "Target reachability check failed after ${delay}s backoff."
-          continue
-        else
-          write_output "proxy=$proxy_url"
-          exit 0
-        fi
-      fi
-      echo "Proxy egress check did not confirm a China mainland exit."
-      if [[ -n "${PROXY_TARGET_URL:-}" ]]; then
-        if curl --silent --show-error --noproxy '' --proxy "$proxy_url" --connect-timeout 8 --max-time 20 \
-          --write-out '%{http_code} %{time_total}\n' --output /dev/null "$PROXY_TARGET_URL" > "$work_dir/target.metrics" 2>/dev/null; then
-          read -r target_status target_elapsed < "$work_dir/target.metrics"
-          echo "Target diagnostic check returned HTTP $target_status in ${target_elapsed}s."
-          if [[ "$target_status" =~ ^[23][0-9][0-9]$ ]]; then
-            echo "Target is reachable through the current proxy egress."
-            write_output "proxy=$proxy_url"
-            exit 0
-          fi
-        else
-          echo "Target diagnostic check failed after ${delay}s backoff."
-        fi
+      else
+        echo "Proxy egress check did not confirm a China mainland exit."
       fi
     else
-      echo "Proxy egress check failed after ${delay}s backoff."
+      echo "Proxy egress check unavailable. Checking school access through the proxy."
+    fi
+    if school_reachable; then
+      write_output "proxy=$proxy_url"
+      exit 0
     fi
   fi
 done

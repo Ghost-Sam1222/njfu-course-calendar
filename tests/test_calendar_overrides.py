@@ -4,10 +4,11 @@ import json
 import tempfile
 import unittest
 from datetime import date
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from sync_calendar import SyncError, build_parser, load_settings, run
+from sync_calendar import SyncError, apply_calendar_overrides, build_parser, load_settings, run
 
 
 class CalendarOverrideTests(unittest.TestCase):
@@ -56,6 +57,7 @@ class CalendarOverrideTests(unittest.TestCase):
                 ])
                 with patch.dict("os.environ", {
                     "JW_USERNAME": "demo", "JW_PASSWORD": "demo", "JW_SEMESTER": "2025-2026-2",
+                    "AUTO_TERM": "false",
                     "TERM_FIRST_MONDAY": date(2026, 3, 2).isoformat(),
                     "AUTO_EXCLUDE_HOLIDAYS": "false", "CALENDAR_OVERRIDES_PATH": str(overrides),
                 }, clear=True), patch("sync_calendar.load_dotenv"):
@@ -66,6 +68,22 @@ class CalendarOverrideTests(unittest.TestCase):
                     run(settings, fixture)
                 self.assertEqual(settings.output_ics.read_text(), "existing calendar")
                 self.assertEqual(settings.output_json.read_text(), "existing data")
+
+    def test_old_semester_additions_are_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            overrides = root / "overrides.json"
+            overrides.write_text(json.dumps({"add": [{
+                "title": "Course", "teacher": "T", "location": "R", "week": 1,
+                "starts_at": "2026-03-02T08:00:00", "ends_at": "2026-03-02T09:00:00",
+            }]}), encoding="utf-8")
+            args = build_parser().parse_args([])
+            with patch.dict("os.environ", {
+                "JW_USERNAME": "demo", "JW_PASSWORD": "demo", "AUTO_TERM": "false",
+                "JW_SEMESTER": "2026-2027-1", "TERM_FIRST_MONDAY": "2026-08-31",
+            }, clear=True), patch("sync_calendar.load_dotenv"):
+                settings = replace(load_settings(args), overrides_path=overrides)
+            self.assertEqual(apply_calendar_overrides(settings, []), [])
 
 
 if __name__ == "__main__":

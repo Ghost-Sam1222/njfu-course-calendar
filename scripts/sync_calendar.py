@@ -8,19 +8,24 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time as time_module
 import uuid
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import urlencode, urljoin
+from urllib.parse import urlencode, urljoin, urlsplit
 from urllib.request import Request, urlopen
+from zoneinfo import ZoneInfo
+
+from portal_timetable import PORTAL_URL, GRID, PortalError, Schedule, read_schedule
 
 DEFAULT_BASE_URL = "https://jwxt.njfu.edu.cn"
 DEFAULT_TZ = "Asia/Shanghai"
 TIMETABLE_PATH = "jsxsd/xskb/xskb_list.do"
-LOGIN_ENTRY_URL = "https://jwxt.njfu.edu.cn/jsxsd/framework/xsMainV.jsp"
+LOGIN_ENTRY_URL = DEFAULT_BASE_URL + "/"
 DEFAULT_EXAM_URLS = [
     "https://jwxt.njfu.edu.cn/jsxsd/xsks/xsksap_list.do",
     "https://jwxt.njfu.edu.cn/jsxsd/xsks/xsksap_list",
@@ -28,21 +33,6 @@ DEFAULT_EXAM_URLS = [
 DEFAULT_HOLIDAY_ICS_URLS = [
     "https://raw.githubusercontent.com/YangH9/ChinaCalendar/master/cal_holiday_1.ics",
 ]
-LUNAR_NEW_YEAR_DATES = {
-    2024: date(2024, 2, 10),
-    2025: date(2025, 1, 29),
-    2026: date(2026, 2, 17),
-    2027: date(2027, 2, 6),
-    2028: date(2028, 1, 26),
-    2029: date(2029, 2, 13),
-    2030: date(2030, 2, 3),
-    2031: date(2031, 1, 23),
-    2032: date(2032, 2, 11),
-    2033: date(2033, 1, 31),
-    2034: date(2034, 2, 19),
-    2035: date(2035, 2, 8),
-    2036: date(2036, 1, 28),
-}
 DEFAULT_SCHOOL_EXCLUDE_DATES = "2026-09-25..2026-10-07"
 DEFAULT_SCHOOL_MAKEUP_DAY_MAP = "2026-09-20=2026-10-06,2026-10-10=2026-10-07"
 SECTION_TIMES = {
@@ -62,6 +52,22 @@ SECTION_TIMES = {
 
 
 class SyncError(RuntimeError):
+    pass
+
+
+class BrowserLoginError(SyncError):
+    """Stop before retrying an explicit authentication rejection via another API."""
+
+
+class TeachingSiteError(BrowserLoginError):
+    """School-side error after SSO, not an explicit password rejection."""
+
+
+class SourcesUnavailable(SyncError):
+    """No verified timetable available."""
+
+
+class TermLookupError(SyncError):
     pass
 
 
@@ -87,6 +93,10 @@ class Settings:
     include_exams: bool
     exam_urls: tuple[str, ...]
     overrides_path: Path
+    term_source: str = "manual"
+    show_credits: bool = False
+    reminders_enabled: bool = False
+    reminder_minutes: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -101,10 +111,25 @@ class CourseEvent:
     event_type: str = "course"
 
 
-@dataclass(frozen=True)
-class BrowserFetchResult:
-    timetable_html: str
-    exam_html: Optional[str] = None
+@dataclass
+class LoginAttempt:
+    submitted: bool = False
+
+    async def login(self, page: Any, settings: Settings) -> None:
+        if self.submitted:
+            raise BrowserLoginError("session_not_accepted")
+        self.submitted = True
+        await submit_unified_login(page, settings)
+        try:
+            await page.wait_for_url(lambda url: not is_school_login(url), wait_until="commit", timeout=30000)
+            await page.wait_for_load_state("domcontentloaded", timeout=30000)
+        except Exception:
+            if is_school_login(page.url):
+                reason = await classify_unified_login_failure(page, settings)
+                if reason != "login_form_still_visible":
+                    raise BrowserLoginError(reason) from None
+            # The portal may reuse an accepted SSO session. Never resubmit here.
+            raise TeachingSiteError("login_navigation_failed") from None
 
 
 def env(name: str, default: Optional[str] = None) -> Optional[str]:
@@ -131,41 +156,6 @@ def require_env(name: str) -> str:
     return value
 
 
-def infer_semester(today: date) -> str:
-    # Chinese universities commonly use "-1" for autumn and "-2" for spring.
-    if today.month >= 8:
-        return f"{today.year}-{today.year + 1}-1"
-    return f"{today.year - 1}-{today.year}-2"
-
-
-def monday_on_or_before(value: date) -> date:
-    return value - timedelta(days=value.weekday())
-
-
-def fallback_spring_anchor(year: int) -> date:
-    lunar_new_year = LUNAR_NEW_YEAR_DATES.get(year)
-    if lunar_new_year:
-        return lunar_new_year + timedelta(days=14)
-    return date(year, 2, 24)
-
-
-def term_anchor_date(semester: str) -> Optional[date]:
-    match = re.match(r"(\d{4})-(\d{4})-([12])$", semester)
-    if not match:
-        return None
-    start_year, end_year, term = match.groups()
-    if term == "1":
-        return date(int(start_year), 9, 1)
-    return fallback_spring_anchor(int(end_year))
-
-
-def infer_first_monday_from_semester(semester: str) -> Optional[date]:
-    anchor = term_anchor_date(semester)
-    if anchor is None:
-        return None
-    return monday_on_or_before(anchor)
-
-
 def request_json(endpoint: str, label: str, params: dict[str, str]) -> Any:
     try:
         import requests
@@ -182,13 +172,12 @@ def request_json(endpoint: str, label: str, params: dict[str, str]) -> Any:
         },
         timeout=20,
     )
-    text = response.text.strip()
     if response.status_code >= 400:
-        raise SyncError(f"{label} HTTP {response.status_code}: {text[:200]}")
+        raise SyncError(f"{label} HTTP {response.status_code}")
     try:
         return response.json()
     except ValueError as exc:
-        raise SyncError(f"{label} did not return JSON. First 200 chars: {text[:200]!r}") from exc
+        raise SyncError(f"{label} did not return JSON.") from exc
 
 
 def request_with_retries(request: Any, endpoint: str, **kwargs: Any) -> Any:
@@ -266,36 +255,22 @@ def resolve_term_from_qz(base_url: str, today: date) -> tuple[Optional[str], Opt
             week_start = parse_any_date(row.get(key))
             if week_start:
                 break
-        if week and week_start:
+        if week and 1 <= week <= 30 and week_start and week_start <= today < week_start + timedelta(days=7):
             semester = find_semester_value(row)
             return semester, week_start - timedelta(weeks=week - 1)
     return None, None
 
 
-def infer_term_info(
-    base_url: str,
-    today: date,
-    semester_hint: Optional[str] = None,
-) -> tuple[str, date]:
-    fallback_semester = semester_hint or infer_semester(today)
-    probe_date = term_anchor_date(fallback_semester) or today
-    qz_semester: Optional[str] = None
-    qz_first_monday: Optional[date] = None
+def infer_term_info(base_url: str, today: date) -> tuple[str, date]:
     try:
-        qz_semester, qz_first_monday = resolve_term_from_qz(base_url, probe_date)
+        semester, first_monday = resolve_term_from_qz(base_url, today)
     except Exception as exc:
-        print(f"warning: could not read term dates from Qiangzhi: {exc}", file=sys.stderr)
-
-    semester = semester_hint or qz_semester or fallback_semester
-    first_monday = (
-        monday_on_or_before(qz_first_monday)
-        if qz_first_monday
-        else infer_first_monday_from_semester(semester)
-    )
-    if first_monday is None:
-        raise SyncError(
-            "Could not infer TERM_FIRST_MONDAY. Set TERM_FIRST_MONDAY=YYYY-MM-DD manually."
-        )
+        category = source_failure_category(exc) if isinstance(exc, SyncError) else type(exc).__name__
+        raise TermLookupError(f"School term lookup failed ({category}); keeping the published calendar.") from exc
+    if not semester or not re.fullmatch(r"\d{4}-\d{4}-[12]", semester) or first_monday is None:
+        raise TermLookupError("School term lookup did not provide both semester and teaching-week dates; keeping the published calendar.")
+    if first_monday.weekday() != 0:
+        raise TermLookupError("School term lookup returned a teaching-week date that is not Monday; keeping the published calendar.")
     return semester, first_monday
 
 
@@ -310,6 +285,23 @@ def parse_bool(value: Optional[str], default: bool = False) -> bool:
     if value is None:
         return default
     return value.strip().lower() in {"1", "true", "yes", "y", "on"}
+
+
+def parse_reminders(enabled: bool) -> tuple[int, ...]:
+    if not enabled:
+        return ()
+    first = env("REMINDER_FIRST_MINUTES", "30")
+    second = env("REMINDER_SECOND_MINUTES")
+    values = (first, second) if second else (first,)
+    try:
+        minutes = tuple(int(value) for value in values)
+    except (TypeError, ValueError) as exc:
+        raise SyncError("Reminder times must be whole minutes before class.") from exc
+    if any(value <= 0 or value > 10080 for value in minutes):
+        raise SyncError("Reminder times must be 1 to 10080 minutes before class.")
+    if len(minutes) == 2 and minutes[0] <= minutes[1]:
+        raise SyncError("The first reminder must be earlier than the second (more minutes before class).")
+    return minutes
 
 
 def parse_date_set(value: Optional[str], name: str) -> frozenset[date]:
@@ -381,25 +373,25 @@ def load_dotenv(path: Path) -> None:
 
 def load_settings(args: argparse.Namespace) -> Settings:
     load_dotenv(Path(".env"))
-    today = date.today()
+    today = datetime.now(ZoneInfo(DEFAULT_TZ)).date()
     base_url = env("JW_BASE_URL", DEFAULT_BASE_URL).rstrip("/") + "/"
-    semester_text = env("JW_SEMESTER")
-    first_monday_text = env("TERM_FIRST_MONDAY")
-    if semester_text and first_monday_text:
-        semester = semester_text
-        first_monday = parse_date(first_monday_text, "TERM_FIRST_MONDAY")
+    legacy_manual = bool(env("JW_SEMESTER") and env("TERM_FIRST_MONDAY"))
+    auto_term = parse_bool(env("AUTO_TERM"), default=not legacy_manual)
+    if auto_term:
+        try:
+            semester, first_monday = infer_term_info(base_url, today)
+            term_source = "school_reported"
+        except TermLookupError:
+            if env("JW_PROVIDER", "qz_app") != "qz_browser" or getattr(args, "raw_json", None):
+                raise
+            # Never build a QZ request or an event from unresolved term data.
+            semester, first_monday, term_source = "", date.min, "portal_pending"
     else:
-        inferred_semester, inferred_first_monday = infer_term_info(
-            base_url,
-            today,
-            semester_text,
-        )
-        semester = semester_text or inferred_semester
-        first_monday = (
-            parse_date(first_monday_text, "TERM_FIRST_MONDAY")
-            if first_monday_text
-            else infer_first_monday_from_semester(semester) or inferred_first_monday
-        )
+        semester = require_env("JW_SEMESTER")
+        first_monday = parse_date(require_env("TERM_FIRST_MONDAY"), "TERM_FIRST_MONDAY")
+        if first_monday.weekday() != 0:
+            raise SyncError("TERM_FIRST_MONDAY must be a Monday.")
+        term_source = "manual"
     excluded_dates = set(parse_date_set(DEFAULT_SCHOOL_EXCLUDE_DATES, "DEFAULT_SCHOOL_EXCLUDE_DATES"))
     excluded_dates.update(
         parse_date_set(
@@ -432,6 +424,10 @@ def load_settings(args: argparse.Namespace) -> Settings:
         include_exams=parse_bool(env("INCLUDE_EXAMS"), default=False),
         exam_urls=parse_url_list(env("EXAM_URLS", env("EXAM_URL"))),
         overrides_path=Path(env("CALENDAR_OVERRIDES_PATH", "data/calendar-overrides.json")),
+        term_source=term_source,
+        show_credits=parse_bool(env("SHOW_CREDITS")),
+        reminders_enabled=parse_bool(env("ENABLE_REMINDERS")),
+        reminder_minutes=parse_reminders(parse_bool(env("ENABLE_REMINDERS"))),
     )
 
 
@@ -460,11 +456,10 @@ class QiangzhiAppClient:
         }
         payload = self._request_json("login", params=params)
         if not isinstance(payload, dict):
-            raise SyncError(f"Unexpected login response: {payload!r}")
+            raise SyncError("Unexpected login response.")
         token = payload.get("token")
         if not token or token == "-1":
-            message = payload.get("msg") or payload.get("message") or payload.get("error") or payload
-            raise SyncError(f"Login failed: {message}")
+            raise BrowserLoginError("Login failed.")
         return str(token)
 
     def fetch_week(self, token: str, week: int) -> list[dict[str, Any]]:
@@ -478,7 +473,7 @@ class QiangzhiAppClient:
         if isinstance(payload, dict) and payload.get("token") == "-1":
             raise SyncError(f"Timetable request for week {week} was rejected: token invalid")
         if not isinstance(payload, list):
-            raise SyncError(f"Unexpected timetable response for week {week}: {payload!r}")
+            raise SyncError(f"Unexpected timetable response for week {week}.")
         return payload
 
     def fetch_term(self) -> list[dict[str, Any]]:
@@ -510,18 +505,102 @@ class QiangzhiAppClient:
         raise SyncError("; ".join(errors))
 
     def _json_response(self, response: Any, label: str) -> Any:
-        text = response.text.strip()
         if response.status_code >= 400:
-            raise SyncError(f"{label} HTTP {response.status_code}: {text[:200]}")
+            raise SyncError(f"{label} HTTP {response.status_code}")
         try:
             return response.json()
         except ValueError as exc:
             raise SyncError(
-                f"{label} did not return JSON. First 200 chars: {text[:200]!r}"
+                f"{label} did not return JSON."
             ) from exc
 
 
-async def fetch_web_pages_with_browser(settings: Settings) -> BrowserFetchResult:
+def is_school_login(url: str) -> bool:
+    parts = urlsplit(url)
+    return (parts.scheme, parts.netloc, parts.path) == ("https", "uia.njfu.edu.cn", "/authserver/login")
+
+
+async def submit_unified_login(page: Any, settings: Settings) -> None:
+    if not is_school_login(page.url):
+        raise BrowserLoginError("unexpected_login_origin")
+    # The current fm1 uses #password for the hidden encrypted value.
+    form = page.locator("form:is(#fm1, #casLoginForm):has(#username:visible):has(input[type=password]:visible)")
+    if await form.count() != 1:
+        raise BrowserLoginError(await classify_unified_login_failure(page, settings))
+    if await form.locator(
+        'input:is([placeholder*="验证码"], [autocomplete="one-time-code"], '
+        '[name*="captcha" i], [name*="otp" i]):visible'
+    ).count():
+        raise BrowserLoginError("verification_required")
+    action = await form.evaluate("element => element.action")
+    submit = form.locator("#passbutton:visible") if await form.get_attribute("id") == "fm1" else (
+        form.get_by_role("button", name="登录", exact=True)
+    )
+    if (not is_school_login(action) or (await form.get_attribute("method") or "").lower() != "post"
+            or await submit.count() != 1 or await submit.get_attribute("formaction") is not None
+            or await submit.get_attribute("formmethod") is not None):
+        raise BrowserLoginError("unexpected_login_form")
+    await form.locator("#username:visible").fill(settings.username)
+    await form.locator("input[type=password]:visible").fill(settings.password)
+    try:
+        # Do not let a slow service redirect turn a completed CAS submit into a second login.
+        await submit.click(no_wait_after=True)
+    except Exception:
+        raise BrowserLoginError("登录提交结果未知，已停止重复登录。") from None
+
+
+async def read_teaching_site(page: Any, settings: Settings, login: LoginAttempt) -> list[CourseEvent]:
+    await goto_with_retries(page, LOGIN_ENTRY_URL, "login page")
+    # The root page redirects via JavaScript; the student landing page can log SSO out.
+    if page.url == LOGIN_ENTRY_URL:
+        await check_teaching_error(page)
+        await page.wait_for_url(lambda url: url != LOGIN_ENTRY_URL, timeout=15000)
+    if is_school_login(page.url):
+        await login.login(page, settings)
+    await check_teaching_login(page)
+    await goto_with_retries(page, build_timetable_url(settings), "timetable page")
+    await check_teaching_login(page)
+    try:
+        await page.wait_for_selector("#timetable", timeout=25000)
+    except Exception as exc:
+        await check_teaching_login(page)
+        raise SyncError("Could not find #timetable after login.") from exc
+    courses = web_html_to_events(settings, await page.content())
+    if not courses:
+        raise SyncError("Timetable returned no events")
+    if any(not 1 <= c.week <= settings.term_weeks for c in courses):
+        raise SyncError("invalid_course_week")
+    check_coverage(courses, previous_events(settings))
+    return courses
+
+
+async def read_optional_exams(page: Any, settings: Settings) -> list[CourseEvent]:
+    for exam_url in settings.exam_urls:
+        try:
+            await goto_with_retries(page, exam_url, "exam page")
+            await check_teaching_login(page)
+            content = await page.content()
+            if looks_like_exam_page(content):
+                return exam_html_to_events(settings, content)
+        except BrowserLoginError:
+            break
+        except Exception:
+            continue
+    return []
+
+
+async def read_portal(page: Any, settings: Settings, login: LoginAttempt) -> Schedule:
+    await goto_with_retries(page, PORTAL_URL, "portal")
+    # The app first loads a JS shell, then either displays the grid or redirects to CAS.
+    await page.wait_for_function("""grid => document.querySelector(grid) ||
+        (location.hostname === 'uia.njfu.edu.cn' && location.pathname === '/authserver/login'
+         && document.querySelector('form'))""", arg=GRID, timeout=25000)
+    if is_school_login(page.url):
+        await login.login(page, settings)
+    return await read_schedule(page)
+
+
+async def fetch_web_pages_with_browser(settings: Settings) -> list[CourseEvent] | Schedule:
     try:
         from playwright.async_api import async_playwright
     except ImportError as exc:
@@ -540,39 +619,29 @@ async def fetch_web_pages_with_browser(settings: Settings) -> BrowserFetchResult
             ),
             locale="zh-CN",
         )
+        login = LoginAttempt()
         try:
-            await goto_with_retries(page, LOGIN_ENTRY_URL, "login page")
-            if "authserver/login" in page.url:
-                login_form = page.locator("#casLoginForm")
-                await login_form.locator("#username").fill(settings.username)
-                await login_form.locator("#password").fill(settings.password)
-                await login_form.get_by_role("button", name="登录").click(no_wait_after=True)
-                await page.wait_for_load_state("domcontentloaded", timeout=60000)
-                await page.wait_for_timeout(2000)
-            if "authserver/login" in page.url:
-                reason = await classify_unified_login_failure(page, settings)
-                raise SyncError(f"Browser login stayed on the unified-auth login page: {reason}.")
-            await goto_with_retries(page, build_timetable_url(settings), "timetable page")
+            if getattr(settings, "term_source", None) != "portal_pending":
+                try:
+                    courses = await asyncio.wait_for(read_teaching_site(page, settings, login), 100)
+                except TeachingSiteError:
+                    print("warning: teaching site SSO failed.", file=sys.stderr)
+                except BrowserLoginError:
+                    raise
+                except Exception as exc:
+                    print(f"warning: teaching site unavailable ({browser_failure_category(exc)}).", file=sys.stderr)
+                else:
+                    if settings.include_exams:
+                        try:
+                            courses.extend(await asyncio.wait_for(read_optional_exams(page, settings), 35))
+                        except TimeoutError:
+                            print("warning: exam query timed out.", file=sys.stderr)
+                    return courses
+            print("warning: trying portal timetable.", file=sys.stderr)
             try:
-                await page.wait_for_selector("#timetable", timeout=60000)
-            except Exception as exc:
-                page_summary = await describe_browser_page(page, settings)
-                raise SyncError(f"Could not find #timetable after login: {page_summary}") from exc
-            timetable_html = await page.content()
-            exam_html = None
-            if settings.include_exams:
-                for exam_url in settings.exam_urls:
-                    try:
-                        await goto_with_retries(page, exam_url, "exam page")
-                        content = await page.content()
-                        if looks_like_exam_page(content):
-                            exam_html = content
-                            break
-                    except Exception as exc:  # pragma: no cover - depends on school website.
-                        print(f"warning: could not fetch exam page {exam_url}: {exc}", file=sys.stderr)
-                if exam_html is None:
-                    print("warning: exam import is enabled, but no exam page was recognized.", file=sys.stderr)
-            return BrowserFetchResult(timetable_html=timetable_html, exam_html=exam_html)
+                return await asyncio.wait_for(read_portal(page, settings, login), 150)
+            except TeachingSiteError:
+                raise SourcesUnavailable("Portal navigation failed.") from None
         finally:
             await browser.close()
 
@@ -581,7 +650,9 @@ async def goto_with_retries(page: Any, url: str, label: str) -> None:
     transient_markers = ("ERR_CONNECTION_RESET", "ERR_CONNECTION_TIMED_OUT", "ERR_TIMED_OUT", "ERR_SSL")
     for retry, delay in enumerate((1, 2, 4), start=1):
         try:
-            await page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            response = await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+            if response and response.status >= 400:
+                raise SyncError(f"{label} HTTP {response.status}")
             return
         except Exception as exc:
             if not any(marker in str(exc) for marker in transient_markers):
@@ -589,9 +660,29 @@ async def goto_with_retries(page: Any, url: str, label: str) -> None:
             print(f"warning: {label} navigation failed (attempt {retry}/4): {type(exc).__name__}", file=sys.stderr)
             await asyncio.sleep(delay)
     try:
-        await page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        response = await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        if response and response.status >= 400:
+            raise SyncError(f"{label} HTTP {response.status}")
     except Exception as exc:
         raise SyncError(f"{label} navigation failed after 3 retries: {type(exc).__name__}") from exc
+
+
+async def check_teaching_login(page: Any) -> None:
+    path = urlsplit(page.url).path
+    if path in ("/authserver/login", "/authserver/logout"):
+        if is_school_login(page.url) or (path == "/authserver/logout" and urlsplit(page.url).hostname == "uia.njfu.edu.cn"):
+            raise TeachingSiteError("teaching_session_ended")
+        raise BrowserLoginError("统一认证已退出，请检查教务入口。")
+    await check_teaching_error(page)
+
+
+async def check_teaching_error(page: Any) -> None:
+    if await page.get_by_text(re.compile("Request Page Not Found|您请求的页面不存在")).count():
+        raise TeachingSiteError("teaching_site_404")
+    if await page.get_by_text("服务器内部错误", exact=False).count():
+        raise TeachingSiteError("教务系统返回 500 服务器内部错误，请稍后再试。")
+    if await page.get_by_text("不存在该用户信息", exact=False).count():
+        raise TeachingSiteError("教务单点登录返回「不存在该用户信息」，请检查教务入口。")
 
 
 async def classify_unified_login_failure(page: Any, settings: Settings) -> str:
@@ -619,7 +710,7 @@ def looks_like_exam_page(html: str) -> bool:
 
 
 def expand_weeks(week_spec: str) -> list[int]:
-    text = normalize_text(week_spec)
+    text = normalize_text(week_spec).replace("，", ",").replace("、", ",")
     match = re.search(r"([0-9,\-\s]+)\(周\)", text)
     if not match:
         return []
@@ -672,7 +763,11 @@ def parse_course_div(div: Any) -> list[dict[str, str]]:
         if set(text) <= {"-"} and len(text) >= 5:
             flush()
             continue
-        if getattr(child, "name", None) != "font" or is_hidden_tag(child):
+        if getattr(child, "name", None) is None:
+            if not current and text:
+                current["title"] = text
+            continue
+        if child.name != "font" or is_hidden_tag(child):
             continue
         title = normalize_text(child.get("title"))
         if title == "教师":
@@ -681,6 +776,8 @@ def parse_course_div(div: Any) -> list[dict[str, str]]:
             current["week_spec"] = text
         elif title == "教室":
             current["location"] = text
+        elif title == "学分":
+            current["credit"] = text
         elif not title and "title" not in current:
             current["title"] = text
     flush()
@@ -709,7 +806,10 @@ def web_html_to_events(settings: Settings, html: str) -> list[CourseEvent]:
                 for course in parse_course_div(div):
                     sections = parse_sections(course["week_spec"])
                     start_time, end_time = time_for_sections(sections)
-                    for week in expand_weeks(course["week_spec"]):
+                    weeks = expand_weeks(course["week_spec"])
+                    if not weeks or weekday_index > 7:
+                        raise SyncError("Invalid course week or weekday.")
+                    for week in weeks:
                         class_date = settings.first_monday + timedelta(weeks=week - 1, days=weekday_index - 1)
                         event = CourseEvent(
                             title=course["title"],
@@ -723,6 +823,7 @@ def web_html_to_events(settings: Settings, html: str) -> list[CourseEvent]:
                                 "week_spec": course["week_spec"],
                                 "sections": sections,
                                 "weekday": weekday_index,
+                                **({"credit": course["credit"]} if course.get("credit") else {}),
                             },
                         )
                         key = stable_event_uid(event)
@@ -771,7 +872,8 @@ def parse_exam_date(text: str, settings: Settings) -> Optional[date]:
 
 def parse_exam_time_range(text: str) -> Optional[tuple[time, time]]:
     normalized = normalize_text(text)
-    match = re.search(r"(\d{1,2}:\d{2})\s*(?:-|~|－|—|至|到)\s*(\d{1,2}:\d{2})", normalized)
+    clock = r"(\d{1,2}:\d{2}(?::\d{2})?)"
+    match = re.search(rf"(?<![\d:]){clock}\s*(?:-|~|－|—|至|到)\s*{clock}(?![\d:])", normalized)
     if not match:
         return None
     start_text, end_text = match.groups()
@@ -788,18 +890,15 @@ def exam_row_to_event(settings: Settings, row: dict[str, str]) -> Optional[Cours
     time_text = find_row_value(row, ("时间",)) or date_text
     exam_date = parse_exam_date(date_text + " " + time_text, settings)
     time_range = parse_exam_time_range(time_text)
-    if not title or exam_date is None or time_range is None:
+    if not title or exam_date is None or time_range is None or time_range[0] >= time_range[1]:
         return None
     location = (
         find_row_value(row, ("地点",))
         or find_row_value(row, ("考场",))
         or find_row_value(row, ("教室",))
     )
-    seat = find_row_value(row, ("座位",)) or find_row_value(row, ("座号",))
     start_time, end_time = time_range
-    raw = {"source": "exam", "row": row}
-    if seat:
-        raw["seat"] = seat
+    raw = {"source": "exam"}
     return CourseEvent(
         title=f"期末考试：{title}",
         teacher="",
@@ -818,19 +917,6 @@ def redact_sensitive_text(text: str, settings: Settings) -> str:
         if secret:
             redacted = redacted.replace(secret, "***")
     return redacted
-
-
-async def describe_browser_page(page: Any, settings: Settings) -> str:
-    try:
-        title = await page.title()
-    except Exception:
-        title = ""
-    try:
-        body_text = await page.locator("body").inner_text(timeout=5000)
-    except Exception:
-        body_text = ""
-    body_text = normalize_text(redact_sensitive_text(body_text, settings))[:500]
-    return f"url={page.url!r}, title={title!r}, body={body_text!r}"
 
 
 def exam_html_to_events(settings: Settings, html: str) -> list[CourseEvent]:
@@ -858,6 +944,8 @@ def exam_html_to_events(settings: Settings, html: str) -> list[CourseEvent]:
                 continue
             if not headers or len(values) < 2:
                 continue
+            if len(values) != len(headers) or len(set(headers)) != len(headers):
+                return []
             row_data = {
                 headers[index]: value
                 for index, value in enumerate(values[: len(headers)])
@@ -899,6 +987,13 @@ def normalize_text(value: Any, fallback: str = "") -> str:
         return fallback
     text = re.sub(r"\s+", " ", str(value)).strip()
     return text or fallback
+
+
+def course_credit(raw: dict[str, Any]) -> Optional[str]:
+    value = normalize_text(raw["credit"] if "credit" in raw else raw.get("xf"))
+    if not re.fullmatch(r"\d{1,2}(?:\.\d{1,2})?", value):
+        return None
+    return value.rstrip("0").rstrip(".") if "." in value else value
 
 
 def course_rows_to_events(settings: Settings, rows: list[dict[str, Any]]) -> list[CourseEvent]:
@@ -948,13 +1043,16 @@ def filter_excluded_dates(settings: Settings, events: list[CourseEvent]) -> list
     ]
 
 
-def apply_makeup_day_map(settings: Settings, events: list[CourseEvent]) -> list[CourseEvent]:
+def apply_makeup_day_map(
+    settings: Settings, events: list[CourseEvent], *, originals: Optional[list[CourseEvent]] = None,
+) -> list[CourseEvent]:
     if not settings.makeup_day_map:
         return events
     expanded = list(events)
+    source_events = events if originals is None else originals
     seen = {stable_event_uid(event) for event in expanded}
     for actual_date, source_date in settings.makeup_day_map.items():
-        for event in events:
+        for event in source_events:
             if event.event_type != "course" or event.starts_at.date() != source_date:
                 continue
             starts_at = datetime.combine(actual_date, event.starts_at.time())
@@ -985,7 +1083,7 @@ def fetch_holiday_dates(settings: Settings) -> set[date]:
             text = fetch_text(url)
             dates.update(parse_holiday_ics_dates(text))
         except Exception as exc:  # pragma: no cover - depends on external service.
-            print(f"warning: could not fetch holiday calendar {url}: {exc}", file=sys.stderr)
+            print(f"warning: could not fetch holiday calendar ({type(exc).__name__})", file=sys.stderr)
     if dates:
         term_start = settings.first_monday
         term_end = settings.first_monday + timedelta(weeks=settings.term_weeks, days=-1)
@@ -1140,18 +1238,19 @@ def generate_ics(settings: Settings, events: list[CourseEvent]) -> str:
         f"X-PUBLISHED-TTL:{settings.refresh_interval}",
     ]
     for event in events:
-        description_parts = ["期末考试" if event.event_type == "exam" else f"第{event.week}周"]
+        description_parts = ["考试" if event.event_type == "exam" else f"第{event.week}周"]
         if event.teacher:
             description_parts.append(f"教师：{event.teacher}")
+        if settings.show_credits and event.event_type == "course":
+            credit = course_credit(event.raw)
+            if credit:
+                description_parts.append(f"学分：{credit}")
         kkzc = normalize_text(event.raw.get("kkzc"))
         if kkzc:
             description_parts.append(f"节次：{kkzc}")
         sections = event.raw.get("sections")
         if sections:
             description_parts.append(f"节次：{min(sections):02d}-{max(sections):02d}节")
-        seat = normalize_text(event.raw.get("seat"))
-        if seat:
-            description_parts.append(f"座位：{seat}")
         makeup_from = normalize_text(event.raw.get("makeup_from"))
         if makeup_from:
             description_parts.append(f"补课源日期：{makeup_from}")
@@ -1169,15 +1268,55 @@ def generate_ics(settings: Settings, events: list[CourseEvent]) -> str:
                 f"SUMMARY:{ics_escape(event.title)}",
                 f"LOCATION:{ics_escape(event.location)}",
                 f"DESCRIPTION:{ics_escape(chr(10).join(description_parts))}",
-                "END:VEVENT",
             ]
         )
+        if settings.reminders_enabled:
+            for minutes in settings.reminder_minutes:
+                lines.extend(
+                    [
+                        "BEGIN:VALARM",
+                        "ACTION:DISPLAY",
+                        f"DESCRIPTION:{ics_escape(event.title)}",
+                        f"TRIGGER:-PT{minutes}M",
+                        "END:VALARM",
+                    ]
+                )
+        lines.append("END:VEVENT")
     lines.append("END:VCALENDAR")
     return "\r\n".join(fold_ics_line(line) for line in lines) + "\r\n"
 
 
-def write_json(path: Path, events: list[CourseEvent]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def publish_outputs(outputs: list[tuple[Path, str]]) -> None:
+    """Stage everything before replacing files. Publish ICS last, rolling back on I/O errors."""
+    if len({path.resolve() for path, _ in outputs}) != len(outputs):
+        raise SyncError("Output paths must be distinct.")
+    with ExitStack() as cleanup, ExitStack() as rollback:
+        def stage(path: Path, data: bytes) -> Path:
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+                staged = Path(temp.name)
+                cleanup.callback(staged.unlink, missing_ok=True)
+                temp.write(data)
+            return staged
+
+        try:
+            pending = []
+            for path, payload in outputs:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                staged = stage(path, payload.encode("utf-8"))
+                backup = stage(path, path.read_bytes()) if path.exists() else None
+                pending.append((path, staged, backup))
+            for path, staged, backup in pending:
+                os.replace(staged, path)
+                if backup is not None:
+                    rollback.callback(os.replace, backup, path)
+                else:
+                    rollback.callback(path.unlink, missing_ok=True)
+            rollback.pop_all()
+        except OSError:
+            raise SyncError("Could not publish calendar files.") from None
+
+
+def timetable_json(events: list[CourseEvent]) -> str:
     payload = [
         {
             "title": event.title,
@@ -1191,7 +1330,24 @@ def write_json(path: Path, events: list[CourseEvent]) -> None:
         }
         for event in events
     ]
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+def term_summary_json(settings: Settings, events: list[CourseEvent], timetable_source: str) -> str:
+    course_dates = [event.starts_at.date() for event in events if event.event_type == "course"]
+    payload = {
+        "schema_version": 1,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "semester": settings.semester,
+        "first_monday": settings.first_monday.isoformat(),
+        "last_class_date": max(course_dates).isoformat() if course_dates else None,
+        "last_class_date_basis": "latest_generated_course_event",
+        "term_source": settings.term_source,
+        "timetable_source": timetable_source,
+        "confidence": {"term": "reported" if settings.term_source == "school_reported" else "configured", "last_class_date": "derived"},
+        "has_manual_adjustments": any(event.raw.get("manual_note") or event.raw.get("source") == "manual_override" for event in events),
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
 
 
 def load_raw_rows(path: Path) -> list[dict[str, Any]]:
@@ -1271,6 +1427,8 @@ def apply_calendar_overrides(settings: Settings, events: list[CourseEvent]) -> l
         end = datetime.fromisoformat(ends_at)
         if end <= start:
             raise SyncError(f"Added calendar override ends before it starts: {title}.")
+        if not settings.first_monday <= start.date() < settings.first_monday + timedelta(weeks=settings.term_weeks):
+            continue
         key = (title, start.strftime("%Y-%m-%dT%H:%M:%S"))
         if key not in existing:
             result.append(
@@ -1288,46 +1446,165 @@ def apply_calendar_overrides(settings: Settings, events: list[CourseEvent]) -> l
     return result
 
 
+def portal_events(schedule: Schedule) -> list[CourseEvent]:
+    events = []
+    for block in schedule.blocks:
+        sections = list(range(block.first, block.last + 1))
+        start, end = time_for_sections(sections)
+        events.append(CourseEvent(
+            block.title, "", block.location, datetime.combine(block.day, start),
+            datetime.combine(block.day, end), block.week,
+            {"source": "portal", "sections": sections, "weekday": block.day.isoweekday()},
+        ))
+    return list({stable_event_uid(event): event for event in events}.values())
+
+
+def verify_portal_term(schedule: Schedule, today: date, settings: Settings | None = None) -> None:
+    if settings and settings.term_source != "portal_pending":
+        if (settings.semester, settings.first_monday) != (schedule.semester, schedule.monday):
+            raise PortalError("term_mismatch")
+    elif not schedule.monday <= today < schedule.monday + timedelta(weeks=schedule.weeks):
+        raise PortalError("stale_term")
+    if settings and schedule.weeks < settings.term_weeks:
+        raise PortalError("short_term")
+
+
+def previous_events(settings: Settings) -> list[CourseEvent]:
+    """Read only event fields from the matching calendar. Never republish raw cached rows."""
+    if not settings.output_ics.exists():
+        return []
+    payload = settings.output_ics.read_text(encoding="utf-8")
+    if not payload.strip():
+        return []
+    cal_id = uuid.uuid5(uuid.NAMESPACE_URL, settings.base_url + settings.username)
+    if f"X-WR-RELCALID:{cal_id}" not in payload.splitlines():
+        # A different account's inherited files must never supply teachers or exams.
+        return []
+    previous = []
+    try:
+        rows = json.loads(settings.output_json.read_text(encoding="utf-8"))
+        for row in rows:
+            start = datetime.fromisoformat(row["starts_at"])
+            if not settings.first_monday <= start.date() < settings.first_monday + timedelta(weeks=settings.term_weeks):
+                continue
+            raw = row.get("raw", {})
+            metadata: dict[str, Any] = {"source": "manual_override"} if raw.get("source") == "manual_override" else {}
+            # Retain only the original section span. An override can extend a
+            # single lesson without making it a multi-section teaching block.
+            sections = raw.get("sections")
+            if (row.get("event_type", "course") == "course" and isinstance(sections, list)
+                    and all(type(s) is int and s in SECTION_TIMES for s in sections)):
+                metadata["sections"] = sections
+            event = CourseEvent(row["title"], row["teacher"], row["location"], start,
+                                datetime.fromisoformat(row["ends_at"]), row["week"], metadata,
+                                row.get("event_type", "course"))
+            previous.append(event)
+        if len(rows) != payload.splitlines().count("BEGIN:VEVENT") or any(
+                f"UID:{stable_event_uid(e)}" not in payload for e in previous):
+            raise ValueError
+    except (ValueError, OSError, KeyError, TypeError, AttributeError):
+        raise SourcesUnavailable("Could not verify the previous timetable.") from None
+    return previous
+
+
+def check_coverage(events: list[CourseEvent], previous: list[CourseEvent]) -> None:
+    courses = [e for e in events if e.event_type == "course"]
+    previous = [e for e in previous if e.event_type == "course" and e.raw.get("source") != "manual_override"]
+    if {e.week for e in previous if e.week} - {e.week for e in courses}:
+        raise SourcesUnavailable("Missing a previously scheduled week.")
+    if previous and len(courses) * 2 <= len(previous):
+        raise SourcesUnavailable("Course count dropped by at least half.")
+
+
+def protect_previous(settings: Settings, events: list[CourseEvent], schedule: Schedule | None,
+                     old: list[CourseEvent]) -> list[CourseEvent]:
+    previous = [e for e in old if e.event_type == "course"]
+    check_coverage(events, previous)
+    if settings.include_exams and not any(e.event_type == "exam" for e in events):
+        print("warning: no fresh exams, keeping prior exams in this term.", file=sys.stderr)
+        events.extend(e for e in old if e.event_type == "exam")
+    if schedule:
+        if any(e.starts_at.date() in schedule.missing for e in previous):
+            raise SourcesUnavailable("Portal omitted a previously scheduled date.")
+        # A matching teacher keeps an unchanged lesson's UID stable across sources.
+        teachers = {(e.title, e.starts_at, e.ends_at, e.location): e.teacher for e in previous}
+        events = [replace(e, teacher=teachers.get((e.title, e.starts_at, e.ends_at, e.location), ""))
+                  if e.raw.get("source") == "portal" else e for e in events]
+    return events
+
+
+def check_portal_sections(events: list[CourseEvent], previous: list[CourseEvent]) -> None:
+    # Compare actual dates after holiday, makeup and cancellation rules.
+    multi_section = {
+        (e.title, e.starts_at) for e in previous
+        if e.event_type == "course" and e.raw.get("source") != "manual_override"
+        and len(set(e.raw.get("sections", []))) > 1
+    }
+    if any(e.raw.get("source") == "portal" and len(e.raw["sections"]) == 1
+           and (e.title, e.starts_at) in multi_section for e in events):
+        raise SourcesUnavailable("Portal shortened a known multi-section course to one section.")
+
+
 def run(settings: Settings, raw_json: Optional[Path] = None) -> None:
+    schedule = None
     if raw_json:
+        timetable_source = "fixture"
         rows = load_raw_rows(raw_json)
         events = course_rows_to_events(settings, rows)
     elif settings.provider == "qz_browser":
         try:
-            pages = asyncio.run(fetch_web_pages_with_browser(settings))
-            events = web_html_to_events(settings, pages.timetable_html)
-            if pages.exam_html:
-                events.extend(exam_html_to_events(settings, pages.exam_html))
+            fetched = asyncio.run(fetch_web_pages_with_browser(settings))
+            if isinstance(fetched, Schedule):
+                schedule = fetched
+                verify_portal_term(schedule, datetime.now(ZoneInfo(DEFAULT_TZ)).date(), settings)
+                settings = replace(
+                    settings, semester=schedule.semester, first_monday=schedule.monday,
+                    term_weeks=schedule.weeks,
+                    term_source="manual" if settings.term_source == "manual" else "school_reported",
+                )
+                events = portal_events(schedule)
+                timetable_source = "school_portal"
+            else:
+                events = fetched
+                timetable_source = "school_web"
+        except BrowserLoginError:
+            raise
         except Exception as exc:
-            print(
-                f"warning: browser timetable fetch failed ({browser_failure_category(exc)}); "
-                "trying Qiangzhi app API.",
-                file=sys.stderr,
-            )
-            rows = QiangzhiAppClient(settings).fetch_term()
-            events = course_rows_to_events(settings, rows)
+            reason = str(exc) if isinstance(exc, PortalError) else type(exc).__name__
+            raise SourcesUnavailable(f"Cannot verify either timetable ({reason}).") from None
     else:
         if settings.provider != "qz_app":
             raise SyncError(f"Unsupported JW_PROVIDER: {settings.provider}")
         rows = QiangzhiAppClient(settings).fetch_term()
+        timetable_source = "school_app_api"
         events = course_rows_to_events(settings, rows)
     if not events:
         raise SyncError(
             f"Timetable returned no events for {settings.semester}. "
             "Refusing to overwrite the published calendar."
         )
+    # Compare source coverage before exclusions. A newly declared holiday
+    # can legitimately remove all remaining classes in a teaching week.
+    previous = []
+    if settings.provider == "qz_browser" and not raw_json:
+        previous = previous_events(settings)
+        events = protect_previous(settings, events, schedule, previous)
     events = apply_makeup_day_map(settings, events)
     events = filter_excluded_dates(settings, events)
+    if not any(e.event_type == "course" for e in events):
+        raise SourcesUnavailable("No courses after filtering.")
     events = apply_calendar_overrides(settings, events)
+    if schedule:
+        check_portal_sections(events, previous)
     events = sorted(events, key=lambda item: (item.starts_at, item.ends_at, item.title))
-    if not events:
-        raise SyncError(
-            f"Timetable returned no events for {settings.semester}. "
-            "Refusing to overwrite the published calendar."
-        )
-    settings.output_ics.parent.mkdir(parents=True, exist_ok=True)
-    settings.output_ics.write_text(generate_ics(settings, events), encoding="utf-8")
-    write_json(settings.output_json, events)
+    if not any(e.event_type == "course" for e in events):
+        raise SourcesUnavailable("No courses after calendar adjustments.")
+    publish_outputs([
+        (settings.output_json, timetable_json(events)),
+        (settings.output_json.with_name("term-summary.json"), term_summary_json(settings, events, timetable_source)),
+        (settings.output_ics, generate_ics(settings, events)),
+    ])
+    print(f"Timetable source: {timetable_source}")
     print(
         f"Generated {settings.output_ics} with {len(events)} events "
         f"for {settings.semester}, weeks 1-{settings.term_weeks}."
@@ -1354,13 +1631,17 @@ def is_temporary_source_unavailable(exc: SyncError) -> bool:
         "Timetable returned no events",
         "Could not find #timetable",
     )
-    return any(marker in text for marker in markers)
+    return isinstance(exc, SourcesUnavailable) or any(marker in text for marker in markers)
 
 
 def browser_failure_category(exc: Exception) -> str:
     text = str(exc)
-    if "Browser login stayed" in text:
-        return "unified_login_rejected"
+    if isinstance(exc, SourcesUnavailable):
+        return "incomplete_timetable"
+    if isinstance(exc, SyncError):
+        http = re.search(r"HTTP [45]\d\d", text)
+        if http:
+            return http[0]
     if "Could not find #timetable" in text:
         return "timetable_container_missing"
     if "navigation failed" in text:
@@ -1369,6 +1650,8 @@ def browser_failure_category(exc: Exception) -> str:
 
 
 def source_failure_category(exc: SyncError) -> str:
+    if isinstance(exc, SourcesUnavailable):
+        return str(exc)
     text = str(exc)
     if "HTTP 403" in text or "access_forbidden" in text:
         return "access_forbidden"
@@ -1388,11 +1671,17 @@ def main() -> int:
         args = build_parser().parse_args()
         settings = load_settings(args)
         run(settings, Path(args.raw_json) if args.raw_json else None)
+        if os.getenv("GITHUB_OUTPUT"):
+            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                output.write("generated=true\n")
         return 0
     except SyncError as exc:
-        if parse_bool(env("SOFT_FAIL_ON_SOURCE_UNAVAILABLE"), default=True) and is_temporary_source_unavailable(exc):
+        if (not isinstance(exc, TermLookupError)
+                and parse_bool(env("SOFT_FAIL_ON_SOURCE_UNAVAILABLE"), default=True)
+                and is_temporary_source_unavailable(exc)
+                and Path(args.output_ics).is_file() and Path(args.output_ics).stat().st_size):
             print(f"warning: timetable source unavailable ({source_failure_category(exc)}).", file=sys.stderr)
-            print("warning: source is temporarily unavailable; keeping the previously published calendar.")
+            print("warning: keeping the previously published calendar without changes.")
             return 0
         print(f"error: {exc}", file=sys.stderr)
         return 1

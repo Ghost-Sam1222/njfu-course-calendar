@@ -15,6 +15,8 @@ permissions:
 jobs:
   sync:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency: calendar-sync
     env:
       HAS_CLASH_CONFIG: ${{ secrets.CLASH_CONFIG_YAML != '' }}
       HAS_CLASH_SUBSCRIPTION: ${{ secrets.CLASH_SUBSCRIPTION_URL != '' }}
@@ -68,17 +70,23 @@ jobs:
           python -m playwright install chromium
 
       - name: Generate iCalendar
+        id: generate
         if: steps.preflight.outputs.should_run == 'true' && ((env.HAS_CLASH_CONFIG != 'true' && env.HAS_CLASH_SUBSCRIPTION != 'true') || steps.mihomo.outcome == 'success')
         env:
           JW_BASE_URL: ${{ vars.JW_BASE_URL || 'https://jwxt.njfu.edu.cn' }}
           JW_USERNAME: ${{ secrets.JW_USERNAME }}
           JW_PASSWORD: ${{ secrets.JW_PASSWORD }}
+          AUTO_TERM: ${{ vars.AUTO_TERM }}
           JW_SEMESTER: ${{ vars.JW_SEMESTER }}
           TERM_FIRST_MONDAY: ${{ vars.TERM_FIRST_MONDAY }}
           TERM_WEEKS: ${{ vars.TERM_WEEKS || '20' }}
           CALENDAR_NAME: ${{ vars.CALENDAR_NAME || '南林课表' }}
           CALENDAR_TIMEZONE: Asia/Shanghai
           CALENDAR_REFRESH_INTERVAL: ${{ vars.CALENDAR_REFRESH_INTERVAL || 'PT6H' }}
+          SHOW_CREDITS: ${{ vars.SHOW_CREDITS || 'false' }}
+          ENABLE_REMINDERS: ${{ vars.ENABLE_REMINDERS || 'false' }}
+          REMINDER_FIRST_MINUTES: ${{ vars.REMINDER_FIRST_MINUTES }}
+          REMINDER_SECOND_MINUTES: ${{ vars.REMINDER_SECOND_MINUTES }}
           JW_PROVIDER: qz_browser
           EXCLUDE_DATES: ${{ vars.EXCLUDE_DATES }}
           MAKEUP_DATES: ${{ vars.MAKEUP_DATES }}
@@ -87,6 +95,7 @@ jobs:
           HOLIDAY_ICS_URLS: ${{ vars.HOLIDAY_ICS_URLS }}
           INCLUDE_EXAMS: ${{ vars.INCLUDE_EXAMS || 'false' }}
           EXAM_URLS: ${{ vars.EXAM_URLS }}
+          CALENDAR_OVERRIDES_PATH: ${{ vars.CALENDAR_OVERRIDES_PATH }}
           SOFT_FAIL_ON_SOURCE_UNAVAILABLE: ${{ vars.SOFT_FAIL_ON_SOURCE_UNAVAILABLE || 'true' }}
           HTTPS_PROXY: ${{ steps.mihomo.outputs.proxy }}
           HTTP_PROXY: ${{ steps.mihomo.outputs.proxy }}
@@ -95,10 +104,17 @@ jobs:
         run: python scripts/sync_calendar.py
 
       - name: Commit changes
-        if: steps.preflight.outputs.should_run == 'true' && ((env.HAS_CLASH_CONFIG != 'true' && env.HAS_CLASH_SUBSCRIPTION != 'true') || steps.mihomo.outcome == 'success')
+        if: steps.generate.outputs.generated == 'true'
         run: |
+          if [ ! -f public/calendar.ics ] || [ ! -f data/timetable.json ]; then
+            echo "::warning::No calendar was generated. Check the school source diagnostics above."
+            exit 0
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -f public/calendar.ics data/timetable.json
+          if [ -f data/term-summary.json ]; then
+            git add -f data/term-summary.json
+          fi
           git diff --cached --quiet || git commit -m "sync course calendar"
           git push
