@@ -56,7 +56,6 @@ jobs:
           CLASH_SUBSCRIPTION_URL: ${{ secrets.CLASH_SUBSCRIPTION_URL }}
           NO_PROXY: ${{ vars.NO_PROXY }}
           PROXY_TARGET_URL: ${{ vars.JW_BASE_URL || 'https://jwxt.njfu.edu.cn' }}
-          NODE_OPTIONS: --use-env-proxy
         run: bash scripts/setup-mihomo.sh
 
       - name: Keep published calendar when proxy is unavailable
@@ -100,7 +99,8 @@ jobs:
           HTTPS_PROXY: ${{ steps.mihomo.outputs.proxy }}
           HTTP_PROXY: ${{ steps.mihomo.outputs.proxy }}
           NO_PROXY: ${{ vars.NO_PROXY }}
-          NODE_OPTIONS: --use-env-proxy
+        # Playwright's bundled Node rejects --use-env-proxy. Python passes
+        # HTTPS_PROXY directly to Chromium via the launch proxy setting.
         run: python scripts/sync_calendar.py
 
       - name: Commit changes
